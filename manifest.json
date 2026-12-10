@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "mehmed.walls",
+  "name": "Walls",
+  "version": "1.0.0",
+  "author": "mehmed",
+  "description": "Pick wallpapers from Simon Stålenhag, dharmx/walls and Wallhaven",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Walls",
+    "description": "Pick wallpapers from Simon Stålenhag, dharmx/walls and Wallhaven",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

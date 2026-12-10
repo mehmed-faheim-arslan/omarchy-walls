@@ -1,0 +1,14 @@
+{
+  "tooltip": "Wallpapers",
+  "title": "Wallpapers",
+  "loading": "Loading collections…",
+  "failed": "Couldn't load the collections. Check your connection.",
+  "retry": "Try again",
+  "note.stalenhag": "Simon Stålenhag's series, in 4K where available. For personal use only.",
+  "note.wallhaven": "This year's top wallhaven.cc wallpapers, safe for work, at least 2560×1440.",
+  "note.github": "Curated wallpaper repos on GitHub, by folder. Previews are resized by wsrv.nl.",
+  "note.commons": "Wikimedia Commons featured pictures: freely licensed photos, at least 2560px wide.",
+  "note.nasa": "NASA's image library: public domain originals, at least 1920px wide.",
+  "note.bing": "Bing's image of the day for the last 8 days, in 4K. For personal use only.",
+  "note.esa": "ESA/Hubble and ESA/Webb's top 100 images, at 4000px. Free to use with credit to ESA."
+}

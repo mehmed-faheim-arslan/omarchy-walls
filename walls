@@ -1,0 +1,356 @@
+#!/bin/bash
+# Helper for the mehmed.walls plugin.
+#
+#   walls collections            JSON: [{source, id, label, group}] for every browsable collection
+#   walls open <source>/<id>     fetch previews, open Omarchy's image picker, download and set the pick
+#
+# Sources:
+#   stalenhag  Simon Stålenhag's own site, one collection per series, 4K/2560px originals
+#   github     curated wallpaper repos, one collection per folder (previews resized by wsrv.nl)
+#   wallhaven  wallhaven.cc, SFW only, at least 2560x1440
+#   commons    Wikimedia Commons featured pictures, landscape and at least 2560px wide
+#   nasa       NASA Image and Video Library (images-api.nasa.gov) originals
+#   bing       Bing's image of the day for the last 8 days, UHD
+#   esa        ESA/Hubble and ESA/Webb top 100 images, 4000px renditions
+#
+# Previews are cached in ~/.cache/omarchy/mehmed.walls; picked wallpapers are
+# kept in ~/Pictures/Wallpapers/<source>/<collection>/.
+
+set -o pipefail
+
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/omarchy/mehmed.walls
+saved=${XDG_PICTURES_DIR:-$HOME/Pictures}/Wallpapers
+ua="omarchy-walls-plugin/1.0 (Omarchy shell wallpaper picker)"
+mkdir -p "$cache"
+
+notify() {
+  omarchy-notification-send --app-name "Walls" -g "󰸉" "$@" 2>/dev/null || printf '%s\n' "$*" >&2
+}
+
+fetch() { # fetch <out> <url> [max-bytes]
+  curl -fsSL -A "$ua" --connect-timeout 10 --max-time 120 --max-filesize "${3:-104857600}" \
+    -o "$1.part" "$2" && mv -f "$1.part" "$1"
+}
+
+api() { # api <url> [curl args...]: a small JSON/HTML response on stdout
+  curl -fsSL -A "$ua" --retry 3 --max-time 60 --max-filesize 5000000 "$@"
+}
+
+fresh() { # fresh <file> <max-age-minutes>
+  [[ -s $1 && -z $(find "$1" -mmin "+$2" 2>/dev/null) ]]
+}
+
+# Keep remote-derived file names to a safe charset.
+safe_name() {
+  local n=${1##*/}
+  n=${n//[^A-Za-z0-9._-]/_}
+  [[ $n == .* || -z $n ]] && n="_$n"
+  printf '%s' "${n:0:180}"
+}
+
+# Looks up <id> in a list of "<id>:<label>:<value>" entries and prints <value>.
+preset() {
+  local entry id value
+  for entry in "${@:2}"; do
+    IFS=: read -r id _ value <<< "$entry"
+    [[ $id == "$1" ]] && { printf '%s' "$value"; return 0; }
+  done
+  return 1
+}
+
+presets_json() { # presets_json <source> <entries...>
+  local entry id label
+  for entry in "${@:2}"; do
+    IFS=: read -r id label _ <<< "$entry"
+    jq -nc --arg s "$1" --arg id "$id" --arg label "$label" '{source: $s, id: $id, label: $label, group: ""}'
+  done
+}
+
+# --- stalenhag -------------------------------------------------------------
+
+stalenhag_series=(
+  "tftl:Tales From the Loop:"
+  "tftf:Things From the Flood:"
+  "es:The Electric State:"
+  "labyrinth:The Labyrinth:"
+  "svema:Svema:"
+  "paleo:Paleo:"
+  "other:Other works:"
+)
+
+# Prints "<thumb-url>\t<full-url>" per image; detail crops share a full image.
+stalenhag_items() {
+  local base="https://www.simonstalenhag.se"
+  preset "$1" "${stalenhag_series[@]}" > /dev/null || return 1
+  api "$base/$1.html" | tr '\n\r' '  ' |
+    grep -oE '<a [^>]*href="[A-Za-z0-9_]+/[A-Za-z0-9._-]+\.(jpg|png)"[^>]*>[[:space:]]*<img [^>]*src="[A-Za-z0-9_]+/[A-Za-z0-9._-]+"' |
+    sed -E 's#.*href="([^"]+)".*src="([^"]+)".*#'"$base"'/\2\t'"$base"'/\1#' |
+    awk -F'\t' '!seen[$2]++'
+}
+
+# --- github ----------------------------------------------------------------
+
+# "<key>:<owner/repo>:<branch>:<path prefix>". A collection is a folder right
+# under the prefix (images at the prefix itself form one collection "all");
+# folders with fewer than 3 images are left out.
+github_repos=(
+  "dharmx:dharmx/walls:main:"
+  "aesthetic:D3Ext/aesthetic-wallpapers:main:images/"
+  "makccr:makccr/wallpapers:master:wallpapers/"
+  "gruvbox:AngelJumbo/gruvbox-wallpapers:main:wallpapers/"
+  "frenzy:FrenzyExists/wallpapers:main:"
+  "catppuccin:zhichaoh/catppuccin-wallpapers:main:"
+  "rosepine:rose-pine/wallpapers:main:"
+  "nordic:linuxdotexe/nordic-wallpapers:master:wallpapers/"
+  "mlfw:mylinuxforwork/wallpaper:main:"
+  "jakoolit:JaKooLit/Wallpaper-Bank:main:wallpapers/"
+  "scopic:michaelScopic/Wallpapers:main:"
+  "minimalistic:DenverCoder1/minimalistic-wallpaper-collection:main:images/"
+  "mocha:orangci/walls-catppuccin-mocha:master:"
+  "dracula:dracula/wallpaper:master:"
+)
+
+github_repo() { # github_repo <key>: sets repo, branch, prefix
+  local entry key
+  for entry in "${github_repos[@]}"; do
+    IFS=: read -r key repo branch prefix <<< "$entry"
+    [[ $key == "$1" ]] && return 0
+  done
+  return 1
+}
+
+# Prints "<collection-id>\t<path>" for every image in repo <key>.
+github_paths() {
+  local repo branch prefix tree
+  github_repo "$1" || return 1
+  tree="$cache/tree-$1.json"
+  fresh "$tree" 1440 || fetch "$tree" "https://api.github.com/repos/$repo/git/trees/$branch?recursive=1" 20000000 ||
+    [[ -s $tree ]] || return 1
+  jq -r --arg key "$1" --arg p "$prefix" '.tree[] | select(.type == "blob")
+    | select(.path | startswith($p) and test("\\.(jpe?g|png|webp)$"; "i")) | .path as $path
+    | ($path[($p | length):] | split("/")) as $rest
+    | (if ($rest | length) > 1 then $rest[0] else "all" end | gsub("[^A-Za-z0-9._-]"; "_")) as $folder
+    | select(($folder | startswith(".") | not) and ($folder | IN("docs", "assets") | not))
+    | "\($key)~\($folder)\t\($path)"' "$tree"
+}
+
+github_items() {
+  local key=${1%%~*} repo branch prefix path enc raw
+  github_repo "$key" || return 1
+  raw="raw.githubusercontent.com/$repo/$branch"
+  github_paths "$key" | awk -F'\t' -v id="$1" '$1 == id { print $2 }' | while IFS= read -r path; do
+    enc=$(jq -rn --arg p "$path" '$p | @uri | gsub("%2F"; "/")')
+    printf 'https://wsrv.nl/?url=%s&w=480&h=270&fit=cover&output=jpg&q=80\thttps://%s\n' \
+      "$(jq -rn --arg u "$raw/$enc" '$u | @uri')" "$raw/$enc"
+  done
+}
+
+github_collections() {
+  local entry key repo
+  # Warm the cached trees in parallel; the listing below then reads them in order.
+  for entry in "${github_repos[@]}"; do
+    github_paths "${entry%%:*}" > /dev/null &
+  done
+  wait
+  for entry in "${github_repos[@]}"; do
+    IFS=: read -r key repo _ <<< "$entry"
+    github_paths "$key" | cut -f1 | sort | uniq -c | awk '$1 >= 3 { print $2 }' | jq -Rc --arg repo "$repo" '{source: "github", id: ., group: $repo,
+      label: (split("~")[1] | if . == "all" then "All" else gsub("[-_]"; " ") | (.[:1] | ascii_upcase) + .[1:] end)}'
+  done
+}
+
+# --- wallhaven -------------------------------------------------------------
+
+wallhaven_presets=(
+  "toplist:Top this year:"
+  "landscape:Landscape:landscape"
+  "space:Space:space"
+  "city:City:city"
+  "nature:Nature:nature"
+  "minimal:Minimal:minimalism"
+  "digital:Digital art:digital art"
+)
+
+wallhaven_items() {
+  local query page json
+  query=$(preset "$1" "${wallhaven_presets[@]}") || return 1
+  for page in 1 2; do
+    json=$(api -G "https://wallhaven.cc/api/v1/search" --data-urlencode "q=$query" -d categories=100 \
+      -d purity=100 -d atleast=2560x1440 -d sorting=toplist -d topRange=1y -d page=$page) || return 1
+    jq -r '.data[]? | select((.thumbs.large // "" | startswith("https://th.wallhaven.cc/"))
+      and (.path // "" | startswith("https://w.wallhaven.cc/"))) | "\(.thumbs.large)\t\(.path)"' <<< "$json"
+  done
+}
+
+# --- commons ---------------------------------------------------------------
+
+commons_categories=(
+  "landscapes:Landscapes:Featured pictures of landscapes"
+  "mountains:Mountains:Featured pictures of mountains"
+  "lakes:Lakes:Featured pictures of lakes"
+  "sunsets:Sunsets:Featured pictures of sunsets"
+  "forests:Forests:Featured pictures of forests"
+  "waterfalls:Waterfalls:Featured pictures of waterfalls"
+  "night:Night:Featured night photography"
+  "cityscapes:Cityscapes:Featured pictures of cityscapes"
+  "galaxies:Galaxies:Featured pictures of galaxies"
+)
+
+# Landscape images of at least 2560px; panoramas are skipped. Originals wider
+# than 7680px are taken as the 3840px rendition Commons serves. Commons returns
+# image info for at most 50 files a request, so pages are 50 files.
+commons_items() {
+  local category json cont=() page
+  category=$(preset "$1" "${commons_categories[@]}") || return 1
+  for page in 1 2 3 4 5 6; do
+    json=$(api -G "https://commons.wikimedia.org/w/api.php" -d action=query -d format=json \
+      -d generator=categorymembers --data-urlencode "gcmtitle=Category:$category" -d gcmtype=file \
+      -d gcmlimit=50 -d prop=imageinfo -d 'iiprop=url|size|mime' -d iiurlwidth=500 "${cont[@]}") || break
+    jq -r '.query.pages // {} | .[] | .imageinfo[0]? // empty
+      | select(.mime == "image/jpeg" or .mime == "image/png")
+      | select(.width >= 2560 and .width >= .height * 1.3 and .width <= .height * 2.4)
+      | (.url | sub("\\?.*"; "")) as $url | (.thumburl // "" | sub("\\?.*"; "")) as $thumb
+      | select(($url | startswith("https://upload.wikimedia.org/")) and ($thumb | test("^https://(upload|thumb)\\.wikimedia\\.org/")))
+      | (if .width > 7680 then ($thumb | sub("/500px-"; "/3840px-")) else $url end) as $full
+      | "\($thumb)\t\($full)"' <<< "$json"
+    page=$(jq -r '.continue.gcmcontinue // empty' <<< "$json")
+    [[ -n $page ]] || break
+    cont=(--data-urlencode "gcmcontinue=$page" -d continue=gcmcontinue\|\|)
+  done
+}
+
+# --- nasa ------------------------------------------------------------------
+
+nasa_queries=(
+  "webb:James Webb:james webb space telescope"
+  "earth:Earth from orbit:earth from space station"
+  "aurora:Aurora:aurora from space"
+  "galaxies:Galaxies:galaxy"
+  "nebulae:Nebulae:nebula"
+  "jupiter:Jupiter:jupiter juno"
+  "saturn:Saturn:saturn cassini"
+)
+
+# Search results carry no dimensions, so each image's metadata is read to keep
+# only landscape originals at least 1920px wide.
+nasa_items() {
+  local query
+  query=$(preset "$1" "${nasa_queries[@]}") || return 1
+  api -G "https://images-api.nasa.gov/search" --data-urlencode "q=$query" -d media_type=image -d page_size=100 |
+    jq -r '.collection.items[]?.data[0].nasa_id // empty | select(test("^[A-Za-z0-9._-]+$"))' |
+    xargs -r -n 1 -P 6 bash -c '
+      b="https://images-assets.nasa.gov/image/$1"
+      curl -fsSL -A "$0" --retry 2 --max-time 20 --max-filesize 1000000 "$b/metadata.json" |
+        jq -r --arg b "$b" --arg id "$1" "
+          ((.\"File:ImageWidth\" // .\"EXIF:ImageWidth\" // 0) | tonumber? // 0) as \$w
+          | ((.\"File:ImageHeight\" // .\"EXIF:ImageHeight\" // 0) | tonumber? // 0) as \$h
+          | select(\$w >= 1920 and \$w >= \$h * 1.2)
+          | \"\(\$b)/\(\$id)~small.jpg\t\(\$b)/\(\$id)~orig.jpg\"" 2>/dev/null' "$ua"
+}
+
+# --- bing ------------------------------------------------------------------
+
+bing_items() {
+  [[ $1 == daily ]] || return 1
+  api "https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=en-US" |
+    jq -r '.images[]?.urlbase // empty | select(test("^/th\\?id=[A-Za-z0-9._-]+$"))
+      | "https://www.bing.com\(.)_400x240.jpg\thttps://www.bing.com\(.)_UHD.jpg"'
+}
+
+# --- esa -------------------------------------------------------------------
+
+esa_sites=(
+  "hubble:Hubble top 100:esahubble.org"
+  "webb:Webb top 100:esawebb.org"
+)
+
+esa_items() {
+  local site
+  site=$(preset "$1" "${esa_sites[@]}") || return 1
+  api "https://$site/images/archive/top100/" |
+    grep -oE "data-lazy=\"https://cdn\.$site/archives/images/[a-z0-9]+/[a-z0-9-]+\.jpg\"" |
+    sed -E 's#.*/([a-z0-9-]+)\.jpg"$#\1#' | awk '!seen[$0]++' |
+    sed "s#.*#https://cdn.$site/archives/images/thumb300y/&.jpg\thttps://cdn.$site/archives/images/publicationjpg/&.jpg#"
+}
+
+# --- commands --------------------------------------------------------------
+
+collections() {
+  {
+    presets_json stalenhag "${stalenhag_series[@]}"
+    github_collections
+    presets_json wallhaven "${wallhaven_presets[@]}"
+    presets_json commons "${commons_categories[@]}"
+    presets_json nasa "${nasa_queries[@]}"
+    presets_json bing "daily:Last 8 days:"
+    presets_json esa "${esa_sites[@]}"
+  } | jq -sc '.'
+}
+
+# Fills <dir> with previews and <dir>/thumbs.tsv ("<preview-name>\t<full-url>\t<preview-url>").
+#
+# The listing is refreshed once a day; previews still missing (a failed
+# download) are fetched again on every open.
+prepare() {
+  local source=$1 id=$2 dir=$3 items thumb full name
+  mkdir -p "$dir"
+  if ! fresh "$dir/thumbs.tsv" 1440; then
+    items=$("${source}_items" "$id") || return 1
+    [[ -n $items ]] || return 1
+    while IFS=$'\t' read -r thumb full; do
+      name=$(safe_name "$full")
+      printf '%s\t%s\t%s\n' "${name%.*}.jpg" "$full" "$thumb"
+    done <<< "$items" > "$dir/thumbs.tsv.new"
+    mv -f "$dir/thumbs.tsv.new" "$dir/thumbs.tsv"
+  fi
+  while IFS=$'\t' read -r name full thumb; do
+    [[ -s $dir/$name ]] || printf '%s\0%s\0' "$dir/$name" "$thumb"
+  done < "$dir/thumbs.tsv" | xargs -0 -r -n 2 -P 4 bash -c \
+    'curl -fsSL -A "$0" --retry 3 --retry-all-errors --max-time 60 --max-filesize 10000000 -o "$1.part" "$2" && mv -f "$1.part" "$1"' "$ua"
+  rm -f "$dir"/*.part
+  compgen -G "$dir/*.jpg" > /dev/null
+}
+
+open() {
+  local source=${1%%/*} id=${1#*/} dir picked full name target current
+  if [[ ! $1 =~ ^(stalenhag|github|wallhaven|commons|nasa|bing|esa)/[A-Za-z0-9._~-]+$ || $id == .* ]]; then
+    notify "Unknown collection" "$1"
+    return 1
+  fi
+
+  exec 8>"${XDG_RUNTIME_DIR:-/tmp}/mehmed.walls.lock"
+  flock -n 8 || return 0
+
+  dir="$cache/$source/$id"
+  fresh "$dir/thumbs.tsv" 1440 || notify -t 3000 --transient "Fetching previews" "$id from $source"
+  if ! prepare "$source" "$id" "$dir"; then
+    notify -u critical "Couldn't load $id" "Check your connection and try again."
+    return 1
+  fi
+
+  current=$(readlink -f "$HOME/.local/state/omarchy/current/background" 2>/dev/null)
+  picked=$(omarchy-menu-images --filterable --selected "$current" "$dir") || return 0
+  [[ -n $picked ]] || return 0
+
+  name=${picked##*/}
+  full=$(awk -F'\t' -v n="$name" '$1 == n { print $2; exit }' "$dir/thumbs.tsv")
+  [[ $full == https://* ]] || { notify -u critical "Couldn't find that wallpaper" "$name"; return 1; }
+
+  target="$saved/$source/$id/$(safe_name "$full")"
+  if [[ ! -s $target ]]; then
+    mkdir -p "${target%/*}"
+    notify -t 3000 --transient "Downloading wallpaper" "${target##*/}"
+    if ! fetch "$target" "$full"; then
+      rm -f "$target.part"
+      notify -u critical "Download failed" "${target##*/}"
+      return 1
+    fi
+  fi
+  omarchy-theme-bg-set "$target"
+}
+
+case $1 in
+  collections) collections ;;
+  open) open "$2" ;;
+  *) echo "Usage: walls collections | walls open <source>/<collection>" >&2; exit 1 ;;
+esac
