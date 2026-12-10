@@ -40,3 +40,7 @@ This plugin only links to images; it doesn't distribute any. Each image keeps it
 - **Wikimedia Commons** featured pictures are freely licensed (usually Creative Commons; check each file's page for attribution terms).
 - **NASA** images are generally public domain.
 - **ESA/Hubble and ESA/Webb** images are CC BY 4.0, credit ESA.
+
+## License
+
+The plugin's code is [MIT](LICENSE). The license covers this repository only, not the wallpapers it downloads.
